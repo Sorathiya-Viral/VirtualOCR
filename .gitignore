@@ -1,0 +1,37 @@
+# --- OS & Editor Settings ---
+.DS_Store
+Thumbs.db
+.vscode/
+
+# --- Environment Secrets (CRITICAL SECURITY) ---
+.env
+.env.local
+.env.development
+.env.production
+
+# --- Node.js Dependencies & Builds ---
+**/node_modules/
+**/build/
+**/dist/
+**/npm-debug.log*
+**/yarn-error.log
+
+# --- Python Virtual Environment & Cache ---
+ocr_engine/venv/
+ocr_engine/__pycache__/
+ocr_engine/*.pyc
+ocr_engine/*.pyo
+ocr_engine/*.pyd
+
+# --- Application Data & Upload Buffers ---
+server/uploads/
+server/scans/
+data/
+
+# --- Backup Files ---
+*.bak
+*.log
+*.tmp
+
+# --- Deployment/Logs ---
+deploy.log
