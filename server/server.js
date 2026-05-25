@@ -1,13 +1,14 @@
 /**
  * @module VirtualOCR_Orchestrator
+ * @version 2.6.0 Enterprise
  * @description Secure Node.js middleware server. Acts as an API Gateway and Firewall 
  * between the React frontend and the backend engines (Python & Gemini).
  * * @security_posture [OWASP Top 10 Defenses]
- * - A01: Broken Access Control -> Absolute Path Resolution & Traversal Blocking
- * - A03: Injection -> Strict MIME and Parameter checks (HPP blocked)
- * - A04: Insecure Design -> Rate Limiting (Anti-DoS) & Multer Max-Size limits
- * - A05: Security Misconfiguration -> Helmet HTTP Headers injected
- * - A08: Software and Data Integrity -> Temporary files wiped universally via `finally` blocks
+ * - A01: Broken Access Control -> path.resolve() boundary checking to prevent directory traversal.
+ * - A03: Injection -> Strict MIME and Parameter checks.
+ * - A04: Insecure Design -> Rate Limiting (Anti-DoS) & Multer Max-Size limits (15MB).
+ * - A05: Security Misconfiguration -> Helmet HTTP Headers hide Express footprints.
+ * - A08: Software and Data Integrity -> Ephemeral buffers wiped universally via `finally` blocks.
  */
 
 require('dotenv').config();
@@ -27,36 +28,30 @@ const app = express();
 // ==========================================
 // SECURITY LAYER 1: HTTP HEADERS & CORS
 // ==========================================
-// [OWASP A05] Hides Express footprints and enforces strict Frame/XSS protection
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 
-// [OWASP A01] Restrict Cross-Origin access solely to the frontend
 const corsOptions = {
     origin: process.env.FRONTEND_URL || 'http://localhost:3000',
     methods: ['GET', 'POST'],
     allowedHeaders: ['Content-Type', 'Authorization']
 };
 app.use(cors(corsOptions));
-
-// Prevent HTTP Parameter Pollution (HPP) by strictly parsing JSON
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
 // ==========================================
 // SECURITY LAYER 2: DOS & PAYLOAD LIMITS
 // ==========================================
-// [OWASP A04] Ratelimit APIs to prevent automated inference spamming
 const apiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 100, // Reasonable cap for active manual use
+    max: 150,
     message: { error: "SECURITY_ALERT: Rate Limit Exceeded. Try again later." }
 });
 app.use('/api/', apiLimiter);
 
-// [OWASP A03 / A04] Block massive files and restrict to purely image MIME types
 const upload = multer({
     dest: 'uploads/',
-    limits: { fileSize: 10 * 1024 * 1024 }, // 10MB Hard Limit
+    limits: { fileSize: 15 * 1024 * 1024 }, // 15MB Maximum Buffer
     fileFilter: (req, file, cb) => {
         if (!file.mimetype.startsWith('image/')) {
             return cb(new Error('SECURITY_ALERT: Only image payloads are permitted.'));
@@ -66,23 +61,24 @@ const upload = multer({
 });
 
 // ==========================================
-// ENTERPRISE STORAGE CONFIGURATION
+// ENTERPRISE WORKSPACE & BOOK-SHELF CONFIG
 // ==========================================
-const SCANS_DIRECTORY = process.env.SCANS_DIRECTORY || '/var/opt/virtualocr/data';
+// Primary Data Mount Point
+const WORKSPACE_DIR = process.env.WORKSPACE_DIR || '/media/sileosec/SANDISK/Viral/Books/CEH/OCR/';
 
-if (!fs.existsSync(SCANS_DIRECTORY)) {
+if (!fs.existsSync(WORKSPACE_DIR)) {
     try {
-        fs.mkdirSync(SCANS_DIRECTORY, { recursive: true });
-        console.log(`[INIT] Created secure data mount at: ${SCANS_DIRECTORY}`);
+        fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
+        console.log(`[INIT] Created secure workspace mount at: ${WORKSPACE_DIR}`);
     } catch (err) {
-        console.error(`\n[FATAL ERROR] Failed to mount storage at ${SCANS_DIRECTORY}`);
+        console.error(`\n[FATAL ERROR] Failed to mount storage at ${WORKSPACE_DIR}`);
         process.exit(1);
     }
 }
 
-// [OWASP A01] express.static internally handles null-byte poisoning, rendering this safe
-app.use('/scans', express.static(SCANS_DIRECTORY));
+app.use('/scans', express.static(WORKSPACE_DIR));
 
+// Gemini Safety Overrides for Cybersecurity Documentation
 const safetySettings = [
     { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
     { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
@@ -94,23 +90,59 @@ const safetySettings = [
 // API ROUTES
 // ==========================================
 
-app.get('/api/files', (req, res) => {
+/**
+ * @route GET /api/modules
+ * @description Scans the root WORKSPACE_DIR for sub-directories (Books/Modules).
+ */
+app.get('/api/modules', (req, res) => {
     try {
-        const files = fs.readdirSync(SCANS_DIRECTORY)
-            // Strict Regex to ignore hidden system files (.env, .DS_Store)
-            .filter(file => file.match(/\.(jpg|jpeg|png|webp|bmp|tiff)$/i))
-            .map(file => ({
-                name: file,
-                url: `http://localhost:5000/scans/${file}`
-            }));
-        res.json({ files });
+        const modules = fs.readdirSync(WORKSPACE_DIR, { withFileTypes: true })
+            .filter(dirent => dirent.isDirectory())
+            .map(dirent => dirent.name);
+        res.json({ modules });
     } catch (error) {
-        res.status(500).json({ error: "Failed to read storage volume." });
+        res.status(500).json({ error: "Failed to scan workspace volume." });
     }
 });
 
+/**
+ * @route GET /api/files
+ * @description Fetches images from a specific module. Hardened against Path Traversal.
+ */
+app.get('/api/files', (req, res) => {
+    const rawModule = req.query.module;
+    if (!rawModule || typeof rawModule !== 'string') return res.status(400).json({ error: "Invalid module parameter." });
+
+    // [SECURITY] Strip directory traversal characters (e.g., ../)
+    const sanitizedModule = path.basename(rawModule);
+    const modulePath = path.resolve(WORKSPACE_DIR, sanitizedModule);
+
+    // [SECURITY] Absolute guarantee that the resolved path is inside WORKSPACE_DIR
+    if (!modulePath.startsWith(path.resolve(WORKSPACE_DIR))) {
+        return res.status(403).json({ error: "SECURITY_ALERT: Path bounds violation." });
+    }
+
+    if (!fs.existsSync(modulePath)) return res.status(404).json({ error: "Module directory not found." });
+
+    try {
+        const files = fs.readdirSync(modulePath)
+            .filter(file => file.match(/\.(jpg|jpeg|png|webp|bmp|tiff)$/i))
+            .map(file => ({
+                name: file,
+                url: `http://localhost:5000/scans/${encodeURIComponent(sanitizedModule)}/${encodeURIComponent(file)}`
+            }));
+        res.json({ files });
+    } catch (error) {
+        res.status(500).json({ error: "Failed to read module volume." });
+    }
+});
+
+/**
+ * @route POST /api/ocr/local
+ * @description Pipes image to Local Python Core. Highly optimized (No AI Formatting).
+ */
 app.post('/api/ocr/local', upload.single('image'), async (req, res) => {
-    if (!req.file) return res.status(400).json({ error: "Invalid or blocked payload." });
+    if (!req.file) return res.status(400).json({ error: "Invalid payload." });
 
     try {
         const form = new FormData();
@@ -121,40 +153,24 @@ app.post('/api/ocr/local', upload.single('image'), async (req, res) => {
             timeout: 60000
         });
 
-        let final_text = response.data.text;
-        let ocr_blocks = response.data.blocks || [];
-        let engine_used = response.data.stats.engine;
-
-        if (req.body.useAiFormatizer === 'true' && final_text && final_text !== "NO_TEXT_DETECTED") {
-            const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-            const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash", safetySettings });
-
-            const hybridPrompt = `You are an experienced Professor of Computer Science. I am giving you raw, messy OCR text extracted from a document. 
-Your ONLY job is to clean, format, and structure this text into a perfect, readable Markdown study note.
-1. Fix any obvious OCR typos.
-2. Structure the data logically: use bullet points for lists, bold text for headers, and Markdown tables for tabular data.
-3. Keep paragraphs intact and readable.
-DO NOT hallucinate or add outside information. Only use the raw text provided.
-
-RAW OCR TEXT:
-${final_text}`;
-
-            const aiResult = await model.generateContent(hybridPrompt);
-            final_text = aiResult.response.text();
-            engine_used += " + Gemini Structurizer";
-        }
-
-        res.json({ text: final_text, blocks: ocr_blocks, meta: { engine: engine_used } });
+        // Optimization: Raw extraction blocks passed directly to frontend overlay. No Gemini overhead.
+        res.json({
+            text: response.data.text,
+            blocks: response.data.blocks || [],
+            meta: { engine: response.data.stats.engine }
+        });
     } catch (error) {
         res.status(500).json({ error: "LOCAL_ENGINE_TIMEOUT_OR_OFFLINE" });
     } finally {
-        // [OWASP A08] Absolute guarantee that tmp files are wiped regardless of API failure
-        if (req.file && fs.existsSync(req.file.path)) {
-            fs.unlinkSync(req.file.path);
-        }
+        // [SECURITY] Memory Wipe
+        if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
     }
 });
 
+/**
+ * @route POST /api/ocr/ai
+ * @description Deep Semantic Extraction via Gemini 2.5. Triggers Frontend Side-Panel.
+ */
 app.post('/api/ocr/ai', upload.single('image'), async (req, res) => {
     if (!req.file) return res.status(400).json({ error: "Invalid payload." });
 
@@ -162,11 +178,12 @@ app.post('/api/ocr/ai', upload.single('image'), async (req, res) => {
         const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
         const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash", safetySettings });
 
-        const prompt = `You are an experienced Professor of Computer Science and Cybersecurity. Analyze this document and create a complete, highly-structured master study note in Markdown.
-1. Extract all text accurately.
-2. If there is a diagram, flowchart, or graph, create a detailed text-based breakdown of how it works and what it represents.
-3. Format everything beautifully using headers (##), bullet points, bold text, and Markdown tables.
-Do not hallucinate data, but format the existing document into a perfect, professional master note.`;
+        // STRICT NON-CONVERSATIONAL PROMPT (Machine-to-Machine format)
+        const prompt = `You are a pure data-extraction engine. Extract all text and data from this image and format it perfectly into structured Markdown (tables, lists, headers).
+CRITICAL RULES:
+- DO NOT include any conversational text, explanations, or conclusions.
+- DO NOT use phrases like "Based on the image".
+- ONLY output the raw, formatted Markdown text.`;
 
         const imagePart = {
             inlineData: {
@@ -180,18 +197,20 @@ Do not hallucinate data, but format the existing document into a perfect, profes
 
         res.json({ text, blocks: [], meta: { engine: "Gemini-2.5-Flash (Premium)" } });
     } catch (error) {
+        res.status(500).json({ text: `[API BLOCKED]: Safety Filter or Network Error.` });
+        // Unmask the error in the backend terminal
+        console.error("\n[GEMINI API CRASH]:", error);
+
+        // Send the actual error message to the frontend UI
         const errMsg = error.message || "Unknown AI Error";
-        res.status(500).json({ text: `[API BLOCKED]: ${errMsg}` });
+        res.status(500).json({ text: `[GEMINI ERROR]: ${errMsg}` });
     } finally {
-        // [OWASP A08] Absolute guarantee that tmp files are wiped
-        if (req.file && fs.existsSync(req.file.path)) {
-            fs.unlinkSync(req.file.path);
-        }
+        // [SECURITY] Memory Wipe
+        if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
     }
 });
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
     console.log(`[SYSTEM] VirtualOCR Gateway active on Port ${PORT}`);
-    console.log(`[SYSTEM] Storage Volume Mounted at: ${SCANS_DIRECTORY}`);
 });

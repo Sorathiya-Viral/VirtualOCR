@@ -10,12 +10,24 @@
 
 @import url('https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400;1,700&display=swap');
 
+/* STRICT VIEWPORT LOCK: Eliminates bounce/scroll malfunctions */
+html,
 body {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
   font-family: 'Space Mono', monospace;
   background-color: #F4F4F5;
 }
 
-/* Custom Scrollbars optimized for macOS/Windows consistency */
+#root {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+}
+
 .ubuntu-scrollbar::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -35,13 +47,10 @@ body {
 }
 
 @layer components {
-
-  /* Layout Architecture */
   .app-header {
-    @apply h-16 shrink-0 border-b-2 border-ubuntu-accent bg-ubuntu-text-main flex items-center justify-between px-6 sticky top-0 z-50 shadow-md;
+    @apply h-16 shrink-0 bg-ubuntu-text-main flex items-center justify-between px-6 sticky top-0 z-50;
   }
 
-  /* FLUID LAYOUT FIX: flex-1 ensures it dynamically fills the space above the minimum height bounds */
   .app-main {
     @apply flex w-full flex-1 overflow-hidden border-b border-ubuntu-border;
   }
@@ -51,7 +60,6 @@ body {
     transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
   }
 
-  /* Interactive Element Defs */
   .toolbar {
     @apply h-14 border-b border-ubuntu-border flex items-center justify-between px-4 shrink-0 bg-ubuntu-panel relative z-20;
   }
@@ -61,12 +69,10 @@ body {
   }
 }
 
-/* --- COMPLEX BUTTONS WITH UBUNTU ACCENTS --- */
 .ubuntu-run-btn {
   @apply bg-ubuntu-accent text-white border border-ubuntu-accent hover:bg-[#D94918] px-5 py-1.5 text-[12px] font-medium tracking-wide rounded flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed relative transition-all duration-200 border-none shadow-sm;
 }
 
-/* --- MARKDOWN OUTPUT TYPOGRAPHY (XSS-Safe rendering block) --- */
 .ubuntu-prose p {
   @apply mb-4 text-ubuntu-text-main leading-relaxed;
 }

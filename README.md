@@ -6,3 +6,11 @@
 ![VirtualOCR_Demo_04](./product/VirtualOCR_Demo_04.png)
 ![VirtualOCR_Demo_05](./product/VirtualOCR_Demo_05.png)
 ![VirtualOCR_Demo_06](./product/VirtualOCR_Demo_06.png)
+![VirtualOCR_Demo_About](./product/VirtualOCR_Demo_About.png)
+
+## .env file structure [server/.env]
+
+```json
+GEMINI_API_KEY="AIzaSyBELtn6pCc8v**************"
+SCANS_DIRECTORY="/media/ubuntu/SANDISK/Books/OCR/"
+```
