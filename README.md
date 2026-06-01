@@ -11,6 +11,7 @@
 ## .env file structure [server/.env]
 
 ```json
-GEMINI_API_KEY="AIzaSyBELtn6pCc8v**************"
+GEMINI_API_KEY="*******************************"
 SCANS_DIRECTORY="/media/ubuntu/SANDISK/Books/OCR/"
+PDF_WORKSPACE_DIR="/media/ubuntu/SANDISK/Books/PDFs/"
 ```

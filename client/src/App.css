@@ -10,7 +10,7 @@
 
 @import url('https://fonts.googleapis.com/css2?family=Space+Mono:ital,wght@0,400;0,700;1,400;1,700&display=swap');
 
-/* STRICT VIEWPORT LOCK: Eliminates bounce/scroll malfunctions */
+/* STRICT VIEWPORT LOCK: Eliminates bounce/scroll malfunctions and ensures canvas integrity */
 html,
 body {
   margin: 0;
@@ -28,9 +28,11 @@ body {
   overflow: auto;
 }
 
+/* Custom Scrollbar Implementation */
 .ubuntu-scrollbar::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
+  min-height: 20px !important;
 }
 
 .ubuntu-scrollbar::-webkit-scrollbar-track {
@@ -38,14 +40,17 @@ body {
 }
 
 .ubuntu-scrollbar::-webkit-scrollbar-thumb {
-  background: #D9D7D5;
-  border-radius: 10px;
+  background-color: rgba(156, 163, 175, 0.5);
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 
-.ubuntu-scrollbar:hover::-webkit-scrollbar-thumb {
-  background: #E95420;
+.ubuntu-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(156, 163, 175, 0.8);
 }
 
+/* Reusable Utility Classes */
 @layer components {
   .app-header {
     @apply h-16 shrink-0 bg-ubuntu-text-main flex items-center justify-between px-6 sticky top-0 z-50;
@@ -65,14 +70,15 @@ body {
   }
 
   .icon-btn {
-    @apply bg-ubuntu-panel border border-ubuntu-border p-1.5 rounded disabled:opacity-30 disabled:cursor-not-allowed hover:bg-ubuntu-accent-hover transition-colors text-ubuntu-text-muted hover:text-ubuntu-text-main;
+    @apply bg-ubuntu-panel border border-ubuntu-border p-1.5 rounded-full disabled:opacity-30 disabled:cursor-not-allowed hover:bg-ubuntu-accent-hover transition-colors text-ubuntu-text-muted hover:text-ubuntu-text-main;
   }
 }
 
 .ubuntu-run-btn {
-  @apply bg-ubuntu-accent text-white border border-ubuntu-accent hover:bg-[#D94918] px-5 py-1.5 text-[12px] font-medium tracking-wide rounded flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed relative transition-all duration-200 border-none shadow-sm;
+  @apply bg-ubuntu-accent text-white border border-ubuntu-accent hover:bg-[#D94918] px-5 py-1.5 text-[12px] font-medium tracking-wide rounded-full flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed relative transition-all duration-200 border-none shadow-sm;
 }
 
+/* Markdown Rendering Styles */
 .ubuntu-prose p {
   @apply mb-4 text-ubuntu-text-main leading-relaxed;
 }

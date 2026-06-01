@@ -23,10 +23,11 @@ ocr_engine/*.pyc
 ocr_engine/*.pyo
 ocr_engine/*.pyd
 
-# --- Application Data & Upload Buffers ---
+# --- Application Data & Upload Buffers + Backups directory ---
 server/uploads/
 server/scans/
 data/
+backups/
 
 # --- Backup Files ---
 *.bak

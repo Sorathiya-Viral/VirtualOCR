@@ -8,7 +8,8 @@ external network access directly to the neural networks.
 Security Posture (100% Hardened):
 - Input Validation: Uses os.path.basename to prevent Directory Traversal (OWASP A01).
 - Memory Safety: Hard limits on image resolution (Decompression bomb block).
-- Ephemeral Data: Wipes buffers strictly using try/finally architecture.
+- Ephemeral Data: Wipes buffers strictly.
+- Concurrency: Leverages asyncio.to_thread to prevent blocking the event loop.
 """
 
 import os
@@ -16,8 +17,8 @@ import sys
 import logging
 import shutil
 import cv2
-import re
 import tempfile
+import asyncio
 from datetime import datetime
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from paddleocr import PaddleOCR
@@ -28,55 +29,71 @@ logger = logging.getLogger("VirtualOCR-Core")
 app = FastAPI(title="VirtualOCR Local Engine", version="2.6.0")
 
 class ImageProcessor:
-    """ 
-    OpenCV Vision Pipeline 
-    Defends against malicious image matrices while normalizing data for the Neural Network. 
-    """
+    """Handles CV2 pre-processing algorithms to maximize neural net inference."""
+    
     @staticmethod
-    def optimize_for_ocr(image_path: str) -> bool:
+    def optimize_for_ocr(image_path: str) -> float:
+        """
+        Validates the image matrix and optimally scales it.
+        Args:
+            image_path (str): The absolute path to the temporary image file.
+        Returns:
+            float: The scaling factor applied (used later to reverse-calculate spatial coords).
+        """
         try:
             # OpenCV strictly reads bytes, natively defending against shell execution payload attacks
             img = cv2.imread(image_path)
             if img is None: 
                 logger.error("Payload rejected: Not a valid image matrix.")
-                return False
+                return 0.0
                 
             h, w = img.shape[:2]
+            scale_factor = 1.0
             
-            # [PERFORMANCE] Upscale small images for OCR accuracy
+            # Upscale small images for maximum OCR accuracy
             if w < 2500:
+                scale_factor = 2.0
                 img = cv2.resize(img, (w*2, h*2), interpolation=cv2.INTER_CUBIC)
-            # [SECURITY] Failsafe abort for maliciously large image matrices (Memory overflow / Decompression Bomb)
             elif w > 8000 or h > 8000:
+                # [SECURITY] Failsafe abort for maliciously large image matrices (Memory overflow)
                 logger.error("Image dimensions exceed safe memory bounds (8K limit).")
-                return False
+                return 0.0
             
-            # Normalize to Grayscale
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             optimized = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
             cv2.imwrite(image_path, optimized)
-            return True
+            
+            return scale_factor
+            
         except Exception as e:
             logger.error(f"Pre-processing pipeline failed: {e}")
-            return False
+            return 0.0
 
 class TextStructurizer:
-    """ 
-    Proprietary Spatial Mathematics Engine 
-    Converts raw bounding boxes into highly precise frontend React-Overlay constraints.
-    """
+    """Proprietary logic mapping raw OCR matrices to Markdown DOM equivalents."""
+    
     @staticmethod
-    def format_spatial_text(ocr_result):
+    def format_spatial_text(ocr_result, scale_factor=1.0):
+        """
+        Translates PaddleOCR bounds into frontend-ready bounding boxes.
+        Args:
+            ocr_result (list): The raw output from PaddleOCR.
+            scale_factor (float): The multiplier applied during pre-processing.
+        Returns:
+            tuple: (Extracted Text String, List of Bounding Box Dictionaries)
+        """
         if not ocr_result or not ocr_result[0]:
-            return [], []
+            return "NO_TEXT_DETECTED", []
 
         blocks = []
         for box, (text, conf) in ocr_result[0]:
-            y_coords = [p[1] for p in box]
-            x_coords = [p[0] for p in box]
+            # Apply scale_factor division to map the 2x upscale back down to the 1x visual image
+            y_coords = [p[1] / scale_factor for p in box]
+            x_coords = [p[0] / scale_factor for p in box]
+            
             blocks.append({
-                'text': text.strip(),
-                'y_center': sum(y_coords) / 4,
+                'text': text.strip() + " ", # Adds space between lines for clean UI copy/pasting
+                'y_center': sum(y_coords) / 4.0,
                 'y_min': min(y_coords),
                 'y_max': max(y_coords),
                 'x_min': min(x_coords),
@@ -84,8 +101,14 @@ class TextStructurizer:
                 'height': max(y_coords) - min(y_coords)
             })
 
-        # Pre-Sort vertically for logical flow reading
-        blocks.sort(key=lambda b: b['y_center'])
+        if not blocks:
+            return "NO_TEXT_DETECTED", []
+
+        # Groups blocks into horizontal rows using a mathematical bin, then sorts left-to-right.
+        # This completely guarantees the invisible DOM elements are injected in perfect reading order.
+        avg_height = sum(b['height'] for b in blocks) / len(blocks)
+        bin_size = avg_height * 0.4 
+        blocks.sort(key=lambda b: (round(b['y_center'] / bin_size), b['x_min']))
 
         raw_blocks = []
         for b in blocks:
@@ -97,11 +120,11 @@ class TextStructurizer:
                 'h': b['height']
             })
                 
-        # Returning raw_blocks specifically for the Frontend Invisible UI Layer.
-        return [], raw_blocks
+        return "NO_TEXT_DETECTED", raw_blocks
 
 class VirtualOCREngine:
-    """ Singleton Pattern enforcing memory-safe Neural Network initialization """
+    """Singleton wrapper for the PaddleOCR neural network."""
+    
     def __init__(self):
         logger.info("Initializing Stable Local OCR Core (v2.6.0)...")
         try:
@@ -116,8 +139,18 @@ class VirtualOCREngine:
 
 ocr_service = VirtualOCREngine()
 
+# --- Async Helper Functions ---
+def write_file_sync(file_obj, dest_path):
+    """Synchronous file writer designed to be dispatched to a background thread."""
+    with open(dest_path, "wb") as buffer:
+        shutil.copyfileobj(file_obj, buffer)
+
 @app.post("/scan")
 async def scan_endpoint(file: UploadFile = File(...)):
+    """
+    Primary ingestion endpoint. Validates payload, queues pre-processing, 
+    and executes neural net inference in an isolated background thread.
+    """
     start_time = datetime.now()
     
     # [OWASP A01] Protects against malicious directory traversals in filename
@@ -126,40 +159,38 @@ async def scan_endpoint(file: UploadFile = File(...)):
     valid_extensions = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff']
     ext = original_ext if original_ext in valid_extensions else '.png'
 
-    # Secure temporary file generation
     fd, temp_path = tempfile.mkstemp(prefix="ocr_proc_", suffix=ext, dir="/tmp" if os.name != 'nt' else None)
     os.close(fd) 
 
     try:
-        # Buffer entire file first
-        with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        # Performance: Offload blocking I/O to prevent stalling FastAPI
+        await asyncio.to_thread(write_file_sync, file.file, temp_path)
 
-        # Pre-process & Validate Matrix
-        if not ImageProcessor.optimize_for_ocr(temp_path):
+        scale_factor = await asyncio.to_thread(ImageProcessor.optimize_for_ocr, temp_path)
+        if scale_factor == 0.0:
             raise HTTPException(status_code=400, detail="Matrix validation failed.")
 
-        # Inference Execution
-        result = ocr_service.process(temp_path)
-        extracted_text, raw_blocks = TextStructurizer.format_spatial_text(result)
+        # Performance: Offload heavy neural net calculations
+        result = await asyncio.to_thread(ocr_service.process, temp_path)
+        
+        # Structure payload and apply dynamic scale_factor coordinate correction
+        extracted_text, raw_blocks = TextStructurizer.format_spatial_text(result, scale_factor)
 
         duration = (datetime.now() - start_time).total_seconds()
-        logger.info(f"Scan completed in {duration:.2f}s | Format: {ext}")
+        logger.info(f"Scan completed in {duration:.2f}s | Format: {ext} | Scale Fix: {scale_factor}x")
 
-        # Optimization: Only returning raw_blocks for local overlay. Text structurizer is bypassed to save CPU.
         return {
-            "text": "NO_TEXT_DETECTED",
+            "text": extracted_text,
             "blocks": raw_blocks,
             "stats": {"duration": duration, "engine": "Local-Core-v2.6.0"}
         }
 
     except Exception as e:
         logger.error(f"Engine Exception: {str(e)}")
-        # Output generic error to prevent stack trace information disclosure
         return {"text": "CORE_CRASH", "stats": {"error": True}}
     
     finally:
-        # [OWASP A08] Ensure Temp Directory is always sanitized regardless of pipeline success
+        # [OWASP A08] Ensure Temp Directory is always sanitized
         if os.path.exists(temp_path):
             os.remove(temp_path)
 

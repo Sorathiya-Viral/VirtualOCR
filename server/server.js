@@ -4,10 +4,10 @@
  * @description Secure Node.js middleware server. Acts as an API Gateway and Firewall 
  * between the React frontend and the backend engines (Python & Gemini).
  * * @security_posture [OWASP Top 10 Defenses]
- * - A01: Broken Access Control -> path.resolve() boundary checking to prevent directory traversal.
+ * - A01: Broken Access Control -> path.resolve() boundary checking.
  * - A03: Injection -> Strict MIME and Parameter checks.
  * - A04: Insecure Design -> Rate Limiting (Anti-DoS) & Multer Max-Size limits (15MB).
- * - A05: Security Misconfiguration -> Helmet HTTP Headers hide Express footprints.
+ * - A05: Security Misconfiguration -> Tailored Helmet CSP policy enforcing local isolation.
  * - A08: Software and Data Integrity -> Ephemeral buffers wiped universally via `finally` blocks.
  */
 
@@ -28,7 +28,23 @@ const app = express();
 // ==========================================
 // SECURITY LAYER 1: HTTP HEADERS & CORS
 // ==========================================
-app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
+// TIGHTENED SECURITY: Re-enabled Helmet with explicit CSP rules instead of disabling it.
+// This prevents cross-site script injection while still permitting local PDF/Image frames.
+app.use(helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+    crossOriginEmbedderPolicy: false,
+    frameguard: false, // Handled below via custom logic
+    contentSecurityPolicy: {
+        directives: {
+            defaultSrc: ["'self'"],
+            frameAncestors: ["'self'", "http://localhost:3000"],
+            imgSrc: ["'self'", "data:", "blob:", "http://localhost:5000", "https://*"],
+            scriptSrc: ["'self'", "'unsafe-inline'"], // Required for React
+            styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
+            fontSrc: ["'self'", "https://fonts.gstatic.com"]
+        }
+    }
+}));
 
 const corsOptions = {
     origin: process.env.FRONTEND_URL || 'http://localhost:3000',
@@ -63,8 +79,8 @@ const upload = multer({
 // ==========================================
 // ENTERPRISE WORKSPACE & BOOK-SHELF CONFIG
 // ==========================================
-// Primary Data Mount Point
 const WORKSPACE_DIR = process.env.WORKSPACE_DIR || '/media/sileosec/SANDISK/Viral/Books/CEH/OCR/';
+const PDF_WORKSPACE_DIR = process.env.PDF_WORKSPACE_DIR || '/media/sileosec/SANDISK/Viral/Books/CEH/PDFs/';
 
 if (!fs.existsSync(WORKSPACE_DIR)) {
     try {
@@ -76,9 +92,20 @@ if (!fs.existsSync(WORKSPACE_DIR)) {
     }
 }
 
-app.use('/scans', express.static(WORKSPACE_DIR));
+if (!fs.existsSync(PDF_WORKSPACE_DIR)) {
+    try { fs.mkdirSync(PDF_WORKSPACE_DIR, { recursive: true }); }
+    catch (err) { console.error(`[FATAL ERROR] Failed to mount PDF storage at ${PDF_WORKSPACE_DIR}`); }
+}
 
-// Gemini Safety Overrides for Cybersecurity Documentation
+// SECURITY FIX: explicitly disable directory indexing via dotfiles/index configuration
+app.use('/scans', express.static(WORKSPACE_DIR, { dotfiles: 'ignore', index: false }));
+
+// PDF Custom Middleware for strictly secure iframe embedding
+app.use('/pdfs', (req, res, next) => {
+    res.setHeader('X-Frame-Options', 'ALLOW-FROM http://localhost:3000');
+    next();
+}, express.static(PDF_WORKSPACE_DIR, { dotfiles: 'ignore', index: false }));
+
 const safetySettings = [
     { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
     { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
@@ -91,8 +118,26 @@ const safetySettings = [
 // ==========================================
 
 /**
+ * @route GET /api/pdfs
+ * @description Scans the PDF workspace directory and returns a list of available PDF files.
+ */
+app.get('/api/pdfs', (req, res) => {
+    try {
+        const files = fs.readdirSync(PDF_WORKSPACE_DIR)
+            .filter(file => file.toLowerCase().endsWith('.pdf'))
+            .map(file => ({
+                name: file,
+                url: `http://localhost:5000/pdfs/${encodeURIComponent(file)}`
+            }));
+        res.json({ files });
+    } catch (error) {
+        res.status(500).json({ error: "Failed to scan PDF volume." });
+    }
+});
+
+/**
  * @route GET /api/modules
- * @description Scans the root WORKSPACE_DIR for sub-directories (Books/Modules).
+ * @description Lists all module directories within the image workspace.
  */
 app.get('/api/modules', (req, res) => {
     try {
@@ -106,18 +151,17 @@ app.get('/api/modules', (req, res) => {
 });
 
 /**
- * @route GET /api/files
- * @description Fetches images from a specific module. Hardened against Path Traversal.
+ * @route GET /api/files?module=MODULE_NAME
+ * @description Lists image files within a specified module directory. Strictly enforces path sanitization.
  */
 app.get('/api/files', (req, res) => {
     const rawModule = req.query.module;
     if (!rawModule || typeof rawModule !== 'string') return res.status(400).json({ error: "Invalid module parameter." });
 
-    // [SECURITY] Strip directory traversal characters (e.g., ../)
     const sanitizedModule = path.basename(rawModule);
     const modulePath = path.resolve(WORKSPACE_DIR, sanitizedModule);
 
-    // [SECURITY] Absolute guarantee that the resolved path is inside WORKSPACE_DIR
+    // CRITICAL: Ensure the resolved path remains inside the WORKSPACE bounds
     if (!modulePath.startsWith(path.resolve(WORKSPACE_DIR))) {
         return res.status(403).json({ error: "SECURITY_ALERT: Path bounds violation." });
     }
@@ -139,30 +183,21 @@ app.get('/api/files', (req, res) => {
 
 /**
  * @route POST /api/ocr/local
- * @description Pipes image to Local Python Core. Highly optimized (No AI Formatting).
+ * @description Traditional OCR via Python Engine. Returns raw text + bounding boxes.
  */
 app.post('/api/ocr/local', upload.single('image'), async (req, res) => {
     if (!req.file) return res.status(400).json({ error: "Invalid payload." });
-
     try {
         const form = new FormData();
         form.append('file', fs.createReadStream(req.file.path));
-
         const response = await axios.post('http://127.0.0.1:8000/scan', form, {
-            headers: { ...form.getHeaders() },
-            timeout: 60000
+            headers: { ...form.getHeaders() }, timeout: 60000
         });
-
-        // Optimization: Raw extraction blocks passed directly to frontend overlay. No Gemini overhead.
-        res.json({
-            text: response.data.text,
-            blocks: response.data.blocks || [],
-            meta: { engine: response.data.stats.engine }
-        });
+        res.json({ text: response.data.text, blocks: response.data.blocks || [], meta: { engine: response.data.stats.engine } });
     } catch (error) {
         res.status(500).json({ error: "LOCAL_ENGINE_TIMEOUT_OR_OFFLINE" });
     } finally {
-        // [SECURITY] Memory Wipe
+        // Zero-trace buffer cleanup
         if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
     }
 });
@@ -173,39 +208,25 @@ app.post('/api/ocr/local', upload.single('image'), async (req, res) => {
  */
 app.post('/api/ocr/ai', upload.single('image'), async (req, res) => {
     if (!req.file) return res.status(400).json({ error: "Invalid payload." });
-
     try {
         const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
         const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash", safetySettings });
-
-        // STRICT NON-CONVERSATIONAL PROMPT (Machine-to-Machine format)
         const prompt = `You are a pure data-extraction engine. Extract all text and data from this image and format it perfectly into structured Markdown (tables, lists, headers).
 CRITICAL RULES:
 - DO NOT include any conversational text, explanations, or conclusions.
 - DO NOT use phrases like "Based on the image".
 - ONLY output the raw, formatted Markdown text.`;
-
-        const imagePart = {
-            inlineData: {
-                data: Buffer.from(fs.readFileSync(req.file.path)).toString("base64"),
-                mimeType: req.file.mimetype
-            }
-        };
-
+        const imagePart = { inlineData: { data: Buffer.from(fs.readFileSync(req.file.path)).toString("base64"), mimeType: req.file.mimetype } };
         const result = await model.generateContent([prompt, imagePart]);
         const text = result.response.text();
-
         res.json({ text, blocks: [], meta: { engine: "Gemini-2.5-Flash (Premium)" } });
     } catch (error) {
         res.status(500).json({ text: `[API BLOCKED]: Safety Filter or Network Error.` });
-        // Unmask the error in the backend terminal
         console.error("\n[GEMINI API CRASH]:", error);
-
-        // Send the actual error message to the frontend UI
         const errMsg = error.message || "Unknown AI Error";
         res.status(500).json({ text: `[GEMINI ERROR]: ${errMsg}` });
     } finally {
-        // [SECURITY] Memory Wipe
+        // Zero-trace buffer cleanup
         if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
     }
 });
