@@ -6,7 +6,9 @@
 ![VirtualOCR_Demo_04](./product/VirtualOCR_Demo_04.png)
 ![VirtualOCR_Demo_05](./product/VirtualOCR_Demo_05.png)
 ![VirtualOCR_Demo_06](./product/VirtualOCR_Demo_06.png)
-![VirtualOCR_Demo_About](./product/VirtualOCR_Demo_About.png)
+![VirtualOCR_Demo_06](./product/VirtualOCR_Demo_07.png)
+![VirtualOCR_Demo_06](./product/VirtualOCR_Demo_08.png)
+
 
 ## .env file structure [server/.env]
 

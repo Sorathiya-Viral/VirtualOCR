@@ -1,14 +1,16 @@
 /**
  * @module VirtualOCR_Orchestrator
- * @version 2.6.0 Enterprise
+ * @version 3.0.0 Enterprise
  * @description Secure Node.js middleware server. Acts as an API Gateway and Firewall 
  * between the React frontend and the backend engines (Python & Gemini).
  * * @security_posture [OWASP Top 10 Defenses]
- * - A01: Broken Access Control -> path.resolve() boundary checking.
+ * - A01: Broken Access Control -> path.resolve() boundary checking for both Image and PDF volumes.
  * - A03: Injection -> Strict MIME and Parameter checks.
  * - A04: Insecure Design -> Rate Limiting (Anti-DoS) & Multer Max-Size limits (15MB).
  * - A05: Security Misconfiguration -> Tailored Helmet CSP policy enforcing local isolation.
  * - A08: Software and Data Integrity -> Ephemeral buffers wiped universally via `finally` blocks.
+ * * @performance 
+ * - Migrated to fs.promises for fully non-blocking asynchronous directory traversals.
  */
 
 require('dotenv').config();
@@ -16,6 +18,7 @@ const express = require('express');
 const multer = require('multer');
 const cors = require('cors');
 const fs = require('fs');
+const fsPromises = fs.promises; // Performance: Async file system operations
 const path = require('path');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
@@ -28,18 +31,20 @@ const app = express();
 // ==========================================
 // SECURITY LAYER 1: HTTP HEADERS & CORS
 // ==========================================
-// TIGHTENED SECURITY: Re-enabled Helmet with explicit CSP rules instead of disabling it.
-// This prevents cross-site script injection while still permitting local PDF/Image frames.
 app.use(helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" },
     crossOriginEmbedderPolicy: false,
-    frameguard: false, // Handled below via custom logic
+    frameguard: false,
     contentSecurityPolicy: {
         directives: {
             defaultSrc: ["'self'"],
-            frameAncestors: ["'self'", "http://localhost:3000"],
-            imgSrc: ["'self'", "data:", "blob:", "http://localhost:5000", "https://*"],
-            scriptSrc: ["'self'", "'unsafe-inline'"], // Required for React
+            connectSrc: ["'self'", "http://localhost:5000", "http://127.0.0.1:5000"],
+            // STRICT FIX: Explicitly whitelist iframe sources
+            frameSrc: ["'self'", "http://localhost:5000", "http://127.0.0.1:5000"],
+            // STRICT FIX: Update ancestors to include the production CLI environments
+            frameAncestors: ["'self'", "http://localhost:3000", "http://127.0.0.1:5000", "http://localhost:5000"],
+            imgSrc: ["'self'", "data:", "blob:", "http://localhost:5000", "http://127.0.0.1:5000", "https://*"],
+            scriptSrc: ["'self'", "'unsafe-inline'"],
             styleSrc: ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com"],
             fontSrc: ["'self'", "https://fonts.gstatic.com"]
         }
@@ -47,7 +52,8 @@ app.use(helmet({
 }));
 
 const corsOptions = {
-    origin: process.env.FRONTEND_URL || 'http://localhost:3000',
+    // STRICT FIX: Explicitly whitelist the dev server and both production loopback addresses
+    origin: ['http://localhost:3000', 'http://127.0.0.1:5000', 'http://localhost:5000'],
     methods: ['GET', 'POST'],
     allowedHeaders: ['Content-Type', 'Authorization']
 };
@@ -82,6 +88,7 @@ const upload = multer({
 const WORKSPACE_DIR = process.env.WORKSPACE_DIR || '/media/sileosec/SANDISK/Viral/Books/CEH/OCR/';
 const PDF_WORKSPACE_DIR = process.env.PDF_WORKSPACE_DIR || '/media/sileosec/SANDISK/Viral/Books/CEH/PDFs/';
 
+// Boot-time sync operations (Safe to block here as it only runs once on startup)
 if (!fs.existsSync(WORKSPACE_DIR)) {
     try {
         fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
@@ -97,12 +104,13 @@ if (!fs.existsSync(PDF_WORKSPACE_DIR)) {
     catch (err) { console.error(`[FATAL ERROR] Failed to mount PDF storage at ${PDF_WORKSPACE_DIR}`); }
 }
 
-// SECURITY FIX: explicitly disable directory indexing via dotfiles/index configuration
+// SECURITY FIX: Explicitly disable directory indexing via dotfiles/index configuration
 app.use('/scans', express.static(WORKSPACE_DIR, { dotfiles: 'ignore', index: false }));
 
 // PDF Custom Middleware for strictly secure iframe embedding
 app.use('/pdfs', (req, res, next) => {
-    res.setHeader('X-Frame-Options', 'ALLOW-FROM http://localhost:3000');
+    // Let the modern CSP frameAncestors rule (above) handle the security natively
+    res.removeHeader('X-Frame-Options');
     next();
 }, express.static(PDF_WORKSPACE_DIR, { dotfiles: 'ignore', index: false }));
 
@@ -113,35 +121,68 @@ const safetySettings = [
     { category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT, threshold: HarmBlockThreshold.BLOCK_NONE },
 ];
 
-// ==========================================
-// API ROUTES
-// ==========================================
+/**
+ * @route GET /api/pdf/modules
+ * @description Retrieves a list of available PDF modules (directories) in the PDF workspace, ensuring strict path validation to prevent directory traversal attacks.
+ * @security SECURITY_ALERT: Path resolution and validation to enforce strict access controls within the defined PDF workspace.
+ * @performance Asynchronous directory reading with fs.promises for non-blocking I/O operations.
+ */
+app.get('/api/pdf/modules', async (req, res) => {
+    try {
+        const dirents = await fsPromises.readdir(PDF_WORKSPACE_DIR, { withFileTypes: true });
+        const modules = dirents
+            .filter(dirent => dirent.isDirectory())
+            .map(dirent => dirent.name);
+        res.json({ modules });
+    } catch (error) {
+        res.status(500).json({ error: "Failed to scan PDF workspace volume." });
+    }
+});
 
 /**
- * @route GET /api/pdfs
- * @description Scans the PDF workspace directory and returns a list of available PDF files.
+ * @route GET /api/pdf/files
+ * @description Retrieves a list of PDF files for a specified module, ensuring strict path validation to prevent directory traversal attacks.
+ * @security SECURITY_ALERT: Path resolution and validation to enforce strict access controls within the defined PDF workspace.
+ * @performance Asynchronous directory reading with fs.promises for non-blocking I/O operations.
  */
-app.get('/api/pdfs', (req, res) => {
+app.get('/api/pdf/files', async (req, res) => {
+    const rawModule = req.query.module;
+    if (!rawModule || typeof rawModule !== 'string') return res.status(400).json({ error: "Invalid module parameter." });
+
+    const sanitizedModule = path.basename(rawModule);
+    const modulePath = path.resolve(PDF_WORKSPACE_DIR, sanitizedModule);
+
+    // CRITICAL: Ensure the resolved path remains inside the PDF_WORKSPACE bounds
+    if (!modulePath.startsWith(path.resolve(PDF_WORKSPACE_DIR))) {
+        return res.status(403).json({ error: "SECURITY_ALERT: Path bounds violation." });
+    }
+
+    if (!fs.existsSync(modulePath)) return res.status(404).json({ error: "Module directory not found." });
+
     try {
-        const files = fs.readdirSync(PDF_WORKSPACE_DIR)
+        const files = await fsPromises.readdir(modulePath);
+        const formattedFiles = files
             .filter(file => file.toLowerCase().endsWith('.pdf'))
             .map(file => ({
                 name: file,
-                url: `http://localhost:5000/pdfs/${encodeURIComponent(file)}`
+                url: `http://localhost:5000/pdfs/${encodeURIComponent(sanitizedModule)}/${encodeURIComponent(file)}`
             }));
-        res.json({ files });
+        res.json({ files: formattedFiles });
     } catch (error) {
-        res.status(500).json({ error: "Failed to scan PDF volume." });
+        res.status(500).json({ error: "Failed to read PDF module volume." });
     }
 });
 
 /**
  * @route GET /api/modules
- * @description Lists all module directories within the image workspace.
+ * @description Retrieves a list of available modules (directories) in the workspace, ensuring strict path validation to prevent directory traversal attacks.
+ * @security SECURITY_ALERT: Path resolution and validation to enforce strict access controls within the defined workspace.
+ * @performance Asynchronous directory reading with fs.promises for non-blocking I/O operations.
  */
-app.get('/api/modules', (req, res) => {
+app.get('/api/modules', async (req, res) => {
     try {
-        const modules = fs.readdirSync(WORKSPACE_DIR, { withFileTypes: true })
+        const dirents = await fsPromises.readdir(WORKSPACE_DIR, { withFileTypes: true });
+        const modules = dirents
             .filter(dirent => dirent.isDirectory())
             .map(dirent => dirent.name);
         res.json({ modules });
@@ -151,10 +192,12 @@ app.get('/api/modules', (req, res) => {
 });
 
 /**
- * @route GET /api/files?module=MODULE_NAME
- * @description Lists image files within a specified module directory. Strictly enforces path sanitization.
+ * @route GET /api/files
+ * @description Retrieves a list of image files for a specified module, ensuring strict path validation to prevent directory traversal attacks.
+ * @security SECURITY_ALERT: Path resolution and validation to enforce strict access controls within the defined workspace.
+ * @performance Asynchronous directory reading with fs.promises for non-blocking I/O operations.
  */
-app.get('/api/files', (req, res) => {
+app.get('/api/files', async (req, res) => {
     const rawModule = req.query.module;
     if (!rawModule || typeof rawModule !== 'string') return res.status(400).json({ error: "Invalid module parameter." });
 
@@ -169,13 +212,14 @@ app.get('/api/files', (req, res) => {
     if (!fs.existsSync(modulePath)) return res.status(404).json({ error: "Module directory not found." });
 
     try {
-        const files = fs.readdirSync(modulePath)
+        const files = await fsPromises.readdir(modulePath);
+        const formattedFiles = files
             .filter(file => file.match(/\.(jpg|jpeg|png|webp|bmp|tiff)$/i))
             .map(file => ({
                 name: file,
                 url: `http://localhost:5000/scans/${encodeURIComponent(sanitizedModule)}/${encodeURIComponent(file)}`
             }));
-        res.json({ files });
+        res.json({ files: formattedFiles });
     } catch (error) {
         res.status(500).json({ error: "Failed to read module volume." });
     }
@@ -183,7 +227,9 @@ app.get('/api/files', (req, res) => {
 
 /**
  * @route POST /api/ocr/local
- * @description Traditional OCR via Python Engine. Returns raw text + bounding boxes.
+ * @description Accepts an image file, forwards it to the local Python OCR engine, and returns extracted text and metadata.
+ * @security SECURITY_ALERT: Strict MIME type enforcement and payload validation to prevent injection attacks.
+ * @performance Ephemeral file handling with guaranteed cleanup in `finally` blocks to prevent storage bloat.
  */
 app.post('/api/ocr/local', upload.single('image'), async (req, res) => {
     if (!req.file) return res.status(400).json({ error: "Invalid payload." });
@@ -197,14 +243,17 @@ app.post('/api/ocr/local', upload.single('image'), async (req, res) => {
     } catch (error) {
         res.status(500).json({ error: "LOCAL_ENGINE_TIMEOUT_OR_OFFLINE" });
     } finally {
-        // Zero-trace buffer cleanup
-        if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        if (req.file && fs.existsSync(req.file.path)) {
+            await fsPromises.unlink(req.file.path).catch(console.error);
+        }
     }
 });
 
 /**
  * @route POST /api/ocr/ai
- * @description Deep Semantic Extraction via Gemini 2.5. Triggers Frontend Side-Panel.
+ * @description Accepts an image file, processes it through the Gemini API, and returns structured Markdown text.
+ * @security SECURITY_ALERT: Strict MIME type enforcement and payload validation to prevent injection attacks.
+ * @performance Ephemeral buffer handling with guaranteed cleanup in `finally` blocks to prevent memory leaks.
  */
 app.post('/api/ocr/ai', upload.single('image'), async (req, res) => {
     if (!req.file) return res.status(400).json({ error: "Invalid payload." });
@@ -226,12 +275,25 @@ CRITICAL RULES:
         const errMsg = error.message || "Unknown AI Error";
         res.status(500).json({ text: `[GEMINI ERROR]: ${errMsg}` });
     } finally {
-        // Zero-trace buffer cleanup
-        if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
+        if (req.file && fs.existsSync(req.file.path)) {
+            await fsPromises.unlink(req.file.path).catch(console.error);
+        }
     }
 });
 
+// ==========================================
+// PRODUCTION FRONTEND SERVING
+// ==========================================
+// 1. Serve the optimized React build folder statically
+app.use(express.static(path.join(__dirname, '../client/build')));
+
+// 2. Catch-all route for React Router (Using Regex for Express 5+ compatibility)
+app.get(/(.*)/, (req, res) => {
+    res.sendFile(path.join(__dirname, '../client/build', 'index.html'));
+});
+
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
-    console.log(`[SYSTEM] VirtualOCR Gateway active on Port ${PORT}`);
+// SECURITY LOCK: '127.0.0.1' ensures the app cannot be accessed via your LAN IP
+app.listen(PORT, '127.0.0.1', () => {
+    console.log(`[SYSTEM] VirtualOCR Gateway active on http://127.0.0.1:${PORT}`);
 });
